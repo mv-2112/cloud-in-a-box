@@ -11,46 +11,37 @@ Address families:
   - The VM network is dual-stack: IPv4 (EXT_*) plus optional IPv6 (EXT_V6_*).
   - Tenant networks get IPv6 /64s from TENANT_V6_POOL, routed without NAT.
 
-Stdlib only, so it runs on a fresh Ubuntu before anything is installed.
+Charms: RELEASE picks the snap's shipped manifest (etc/manifests/<track>/<risk>.yml);
+site.env is merged over it. CHARM_CHANNELS overrides are checked against what the
+snap ships, and each charm's channel against Charmhub for this host's Ubuntu base.
+
+Stdlib only (plus PyYAML to read the snap's manifest, which Ubuntu ships), so it
+runs on a fresh Ubuntu before anything is installed.
 """
 
+import copy
 import ipaddress
 import json
 import os
+import re
+import shutil
 import socket
 import subprocess
 import sys
+import urllib.error
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 MANIFEST = HERE / "manifest.yaml"
 TFVARS = HERE.parent / "terraform" / "site.auto.tfvars.json"
 
-# Charms Sunbeam deploys from the OpenStack track (its OPENSTACK_CHANNEL,
-# always "<track>/stable" whatever the snap's channel), from snap-openstack
-# stable/2026.1 sunbeam/versions.py and the features install.sh enables.
-# CHARM_CHANNEL in site.env points all of them at one channel instead.
-OPENSTACK_CORE_CHARMS = (
-    "cinder-k8s", "glance-k8s", "horizon-k8s", "keystone-k8s", "keystone-saml-k8s",
-    "neutron-k8s", "nova-k8s", "placement-k8s",
-    "openstack-network-agents", "sunbeam-ovn-proxy", "openstack-hypervisor",
-    "sunbeam-machine", "sunbeam-clusterd", "cinder-volume", "cinder-volume-ceph",
-    "epa-orchestrator",
-)
-# Charms that install an OpenStack snap themselves, with snap-channel set by
-# Sunbeam to "<track>/stable" too. Manifest charm config overrides it
-# (steps/sunbeam_machine.py, microovn.py, cinder_volume.py, clusterd.py and
-# the hypervisor plan's merge(..., var.charm_config)).
-OPENSTACK_SNAP_CHARMS = (
-    "openstack-network-agents", "epa-orchestrator", "cinder-volume",
-    "sunbeam-clusterd", "openstack-hypervisor",
-)
-OPENSTACK_FEATURE_CHARMS = {
-    "secrets": ("barbican-k8s",),
-    "loadbalancer": ("octavia-k8s", "openstack-port-cni-k8s"),
-    "caas": ("magnum-k8s",),
-    "orchestration": ("heat-k8s",),
-}
+# The snap ships a manifest per release channel: RELEASE="2026.1/edge" starts
+# from etc/manifests/2026.1/edge.yml and site.env is merged over it, so the
+# charm list and channels come from the snap, not from this script.
+SNAP_MANIFESTS = Path(os.environ.get("SUNBEAM_MANIFEST_DIR", "/snap/openstack/current/etc/manifests"))
+RISKS = ("stable", "candidate", "beta", "edge")  # most to least stable
 
 Net = ipaddress.IPv4Network | ipaddress.IPv6Network
 Addr = ipaddress.IPv4Address | ipaddress.IPv6Address
@@ -131,6 +122,321 @@ def host_addrs() -> dict[str, list[Iface]]:
     return result
 
 
+# --------------------------------------------------------------------------
+# Base manifest: the snap's shipped manifest for RELEASE, with site.env merged
+# over it. Charm channels are checked against it and against Charmhub.
+# --------------------------------------------------------------------------
+
+
+class CharmhubUnavailable(Exception):
+    pass
+
+
+def parse_channel(channel: str) -> tuple[str, str]:
+    """'4.0/edge' -> ('4.0', 'edge'); 'edge' -> ('latest', 'edge'); '4.0' -> ('4.0', 'stable')."""
+    parts = channel.strip().split("/")
+    if len(parts) == 1:
+        return ("latest", parts[0]) if parts[0] in RISKS else (parts[0], "stable")
+    return parts[0], parts[1]
+
+
+def norm_channel(channel: str) -> str:
+    track, risk = parse_channel(channel)
+    return f"{track}/{risk}"
+
+
+def _track_key(track: str) -> tuple[int, ...] | None:
+    m = re.fullmatch(r"v?(\d+(?:\.\d+)*)", track)
+    return tuple(int(p) for p in m.group(1).split(".")) if m else None
+
+
+def _risk_rank(risk: str) -> int:
+    return RISKS.index(risk) if risk in RISKS else len(RISKS)
+
+
+def compare_channels(default: str, override: str) -> str | None:
+    """Why `override` is lesser than (or merely different from) `default`.
+
+    "same", "older" (older track), "less stable" (same track, riskier),
+    "unordered" (tracks that can't be ranked, e.g. latest vs 4.0), or None if
+    the override is as good or better.
+    """
+    dt, dr = parse_channel(default)
+    ot, orr = parse_channel(override)
+    if (dt, dr) == (ot, orr):
+        return "same"
+    if dt == ot:
+        return "less stable" if _risk_rank(orr) > _risk_rank(dr) else None
+    dk, ok = _track_key(dt), _track_key(ot)
+    if dk and ok:
+        return "older" if ok < dk else None
+    return "unordered"
+
+
+def load_base(release: str) -> tuple[dict | None, Path]:
+    """The snap's shipped manifest for RELEASE, or (None, the path it should be at)."""
+    track, risk = parse_channel(release)
+    path = SNAP_MANIFESTS / track / f"{risk}.yml"
+    if not path.is_file():
+        return None, path
+    import yaml  # python3-yaml ships with Ubuntu (cloud-init needs it)
+
+    return yaml.safe_load(path.read_text()) or {}, path
+
+
+def charm_entries(manifest: dict):
+    """Yield (name, entry) for every charm under core and features."""
+    core = ((manifest.get("core") or {}).get("software") or {}).get("charms") or {}
+    for name, cfg in core.items():
+        if isinstance(cfg, dict):
+            yield name, cfg
+    for feat in (manifest.get("features") or {}).values():
+        for name, cfg in ((((feat or {}).get("software") or {}).get("charms")) or {}).items():
+            if isinstance(cfg, dict):
+                yield name, cfg
+
+
+def deep_merge(base: dict, over: dict) -> dict:
+    """`over` wins; dicts merge recursively, everything else (lists too) is replaced."""
+    out = copy.deepcopy(base)
+    for k, v in over.items():
+        if isinstance(v, dict) and isinstance(out.get(k), dict):
+            out[k] = deep_merge(out[k], v)
+        else:
+            out[k] = copy.deepcopy(v)
+    return out
+
+
+def check_overrides(base: dict, overrides: dict[str, str]) -> list[str]:
+    """Warnings for CHARM_CHANNELS entries that are lesser than the shipped manifest's."""
+    shipped = {name: cfg["channel"] for name, cfg in charm_entries(base) if cfg.get("channel")}
+    out: list[str] = []
+    for name, chan in overrides.items():
+        if not chan:
+            continue
+        if name not in shipped:
+            out.append(
+                f"CHARM_CHANNELS: {name} is not in the shipped manifest (typo, or a charm Sunbeam "
+                "doesn't manage for this release); it will be added as given"
+            )
+            continue
+        why = compare_channels(shipped[name], chan)
+        if why == "same":
+            out.append(f"CHARM_CHANNELS: {name}={chan} is what the snap already ships; the override is redundant, remove it")
+        elif why == "older":
+            out.append(f"CHARM_CHANNELS: {name}={chan} is an OLDER track than the shipped {shipped[name]}; stale override?")
+        elif why == "less stable":
+            out.append(
+                f"CHARM_CHANNELS: {name}={chan} is LESS STABLE than the shipped {shipped[name]}; "
+                "if it was added to work around a missing stable charm, try removing it"
+            )
+        elif why == "unordered":
+            out.append(
+                f"CHARM_CHANNELS: {name}={chan} is on a different track from the shipped {shipped[name]}; "
+                "can't tell which is newer, check this is intended"
+            )
+    return out
+
+
+def apply_charm_settings(base: dict, release: str, charm_channel: str, overrides: dict[str, str]) -> dict:
+    """The shipped manifest plus CHARM_CHANNEL and CHARM_CHANNELS.
+
+    CHARM_CHANNEL (when it differs from RELEASE) moves every charm that follows
+    the release track, and the snap-channel its charm installs, to that channel.
+    Charms on their own track (rabbitmq-k8s 4.0/..., role-distributor latest/...)
+    are left alone: use CHARM_CHANNELS for those.
+    """
+    out = copy.deepcopy(base)
+    rel_track = parse_channel(release)[0]
+    if charm_channel and charm_channel != release:
+        for _name, cfg in charm_entries(out):
+            if cfg.get("channel") and parse_channel(cfg["channel"])[0] == rel_track:
+                cfg["channel"] = charm_channel
+            conf = cfg.get("config")
+            if isinstance(conf, dict) and conf.get("snap-channel") and parse_channel(conf["snap-channel"])[0] == rel_track:
+                conf["snap-channel"] = charm_channel
+    seen: set[str] = set()
+    for name, cfg in charm_entries(out):
+        if overrides.get(name):
+            cfg["channel"] = overrides[name]
+            seen.add(name)
+    for name, chan in overrides.items():
+        if chan and name not in seen:
+            out.setdefault("core", {}).setdefault("software", {}).setdefault("charms", {})[name] = {"channel": chan}
+    return out
+
+
+def host_base() -> str | None:
+    """Ubuntu version of this host, e.g. '26.04'."""
+    try:
+        for line in Path("/etc/os-release").read_text().splitlines():
+            if line.startswith("VERSION_ID="):
+                return line.split("=", 1)[1].strip().strip('"')
+    except OSError:
+        pass
+    return None
+
+
+def charmhub_channels(name: str, timeout: int = 15) -> dict[str, set[str]] | None:
+    """{channel: {bases}} for a charm; None if Charmhub has no such charm."""
+    url = f"https://api.charmhub.io/v2/charms/info/{name}?fields=channel-map"
+    req = urllib.request.Request(url, headers={"Accept": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            data = json.load(r)
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return None
+        raise CharmhubUnavailable(f"HTTP {e.code}") from e
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        raise CharmhubUnavailable(str(e)) from e
+    out: dict[str, set[str]] = {}
+    for entry in data.get("channel-map", []):
+        ch = entry.get("channel") or {}
+        base = ch.get("base") or {}
+        if ch.get("name") and base.get("channel"):
+            out.setdefault(norm_channel(ch["name"]), set()).add(base["channel"])
+    return out
+
+
+def _suggest_channel(chans: dict[str, set[str]], want: str, target: str) -> str | None:
+    ok = [c for c, bases in chans.items() if target in bases]
+    same = [c for c in ok if parse_channel(c)[0] == parse_channel(want)[0]]
+    pool = sorted(same or ok, key=lambda c: _risk_rank(parse_channel(c)[1]))
+    return pool[0] if pool else None
+
+
+def charmhub_check(manifest: dict, target: str | None, mode: str = "warn", fetch=charmhub_channels):
+    """Does each charm's channel have a build for the host's Ubuntu base?
+
+    Charms deployed to the host (machine model) must match the host base; this
+    is what failed for role-distributor on 26.04 ("charm or bundle not found
+    for channel latest/stable, base amd64/ubuntu/26.04"). Charms named *-k8s
+    run in Kubernetes with their own base, so they are skipped. That is a
+    naming heuristic, so by default this only warns (mode "error" blocks, "off"
+    skips). Returns (warnings, errors).
+    """
+    if mode == "off" or not target:
+        return [], []
+    todo = {name: norm_channel(cfg["channel"]) for name, cfg in charm_entries(manifest)
+            if cfg.get("channel") and not name.endswith("-k8s")}
+    warn: list[str] = []
+    err: list[str] = []
+    sink = err if mode == "error" else warn
+
+    def one(name: str):
+        try:
+            return name, fetch(name), None
+        except CharmhubUnavailable as e:
+            return name, None, str(e)
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(one, sorted(todo)))
+
+    down = [why for _n, _c, why in results if why]
+    if down:
+        warn.append(f"Charmhub unreachable ({down[0]}): skipped the ubuntu@{target} base check for {len(down)} charm(s)")
+    for name, chans, why in results:
+        if why:
+            continue
+        want = todo[name]
+        if chans is None:
+            warn.append(f"{name}: not found on Charmhub (renamed or private?)")
+        elif not chans:
+            warn.append(f"{name}: Charmhub gave no base information; skipped")
+        elif want not in chans:
+            sink.append(f"{name}: channel {want} does not exist on Charmhub (has: {', '.join(sorted(chans))})")
+        elif target not in chans[want]:
+            s = _suggest_channel(chans, want, target)
+            hint = f'; try CHARM_CHANNELS="{name}={s}"' if s else f"; no channel of {name} has a {target} build"
+            sink.append(
+                f"{name}: {want} has no ubuntu@{target} build (has {', '.join(sorted(chans[want]))}). "
+                f"Deploying it to this host will fail{hint}"
+            )
+    return warn, err
+
+
+# --------------------------------------------------------------------------
+# Host state that breaks Juju's LXD containers
+# --------------------------------------------------------------------------
+
+
+def _run(cmd: list[str]) -> str | None:
+    """stdout of cmd, or None if it can't run (missing, or sudo wants a password)."""
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return r.stdout if r.returncode == 0 else None
+
+
+def _active(unit: str) -> bool:
+    try:
+        return subprocess.run(["systemctl", "is-active", "--quiet", unit], timeout=10).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def host_preflight(nics: dict) -> None:
+    """Docker and firewall state that makes Juju's bootstrap fail at 'apt-get update'.
+
+    Docker sets the iptables FORWARD policy to DROP and, if it is removed or
+    stopped, leaves that and its DOCKER-* chains loaded until reboot. LXD's own
+    rules can't override a DROP policy, so Juju's controller container comes up
+    but can't reach the network. The policy is read with `sudo -n`; if that
+    needs a password the check falls back to what needs no privileges.
+    """
+    docker_running = _active("docker")
+    docker_installed = bool(shutil.which("docker") or shutil.which("dockerd"))
+    docker0 = "docker0" in nics
+
+    rules = _run(["sudo", "-n", "iptables", "-S", "FORWARD"])
+    policy = None
+    lxd_allowed = False
+    if rules is not None:
+        policy = "DROP" if "-P FORWARD DROP" in rules else "ACCEPT"
+        lxd_allowed = any("lxdbr0" in ln and ln.endswith("-j ACCEPT") for ln in rules.splitlines() if ln.startswith("-A FORWARD"))
+
+    allow_lxd = (
+        "sudo iptables -I DOCKER-USER -i lxdbr0 -j ACCEPT; "
+        "sudo iptables -I DOCKER-USER -o lxdbr0 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT"
+    )
+    if policy == "DROP" and not lxd_allowed:
+        if docker_running:
+            errors.append(
+                "Docker is running and has set the iptables FORWARD policy to DROP: Juju's LXD containers "
+                "would have no network and bootstrap fails at 'apt-get update'. Stop and remove Docker "
+                f"(sudo apt purge docker.io; reboot), or allow LXD's bridge: {allow_lxd}"
+            )
+        else:
+            errors.append(
+                "the iptables FORWARD policy is DROP"
+                + (" (Docker's rules are still loaded although it isn't running)" if docker0 or docker_installed else "")
+                + ": Juju's LXD containers would have no network and bootstrap fails at 'apt-get update'. "
+                "Reboot to clear it, or: sudo apt purge docker.io; sudo ip link delete docker0; "
+                "sudo iptables -P FORWARD ACCEPT (the DOCKER-* chains stay until reboot)"
+            )
+    elif policy is None and (docker_running or docker0):
+        warnings.append(
+            "Docker's bridge (docker0) is present and the iptables FORWARD policy couldn't be read "
+            "(no passwordless sudo). If it is DROP, Juju's LXD containers get no network; check: "
+            "sudo iptables -S FORWARD | head -1"
+        )
+    elif docker_installed or docker_running:
+        warnings.append(
+            "Docker is installed: it sets the iptables FORWARD policy to DROP whenever it starts, which "
+            f"breaks LXD containers (Juju's too). Remove it, or allow LXD's bridge: {allow_lxd}"
+        )
+    elif docker0:
+        warnings.append("a stale docker0 bridge exists (Docker was removed); sudo ip link delete docker0, or reboot")
+
+    if _active("ufw"):
+        warnings.append(
+            "ufw is active and may block routed traffic from LXD's bridge: "
+            "sudo ufw allow in on lxdbr0; sudo ufw route allow in on lxdbr0; sudo ufw route allow out on lxdbr0"
+        )
+
+
 def main() -> int:
     check_only = "--check-only" in sys.argv
 
@@ -152,7 +458,7 @@ def main() -> int:
     ext_type = env("EXT_NETWORK_TYPE")
     vlan = env("EXT_VLAN_ID", required=False)
     region = env("REGION")
-    release = env("RELEASE", required=False)
+    release = env("RELEASE")
     # Default: the charms follow the snap's channel (snap 2026.1/edge ->
     # charms 2026.1/edge). "default" leaves Sunbeam's own choice.
     charm_channel = env("CHARM_CHANNEL", required=False) or release
@@ -178,6 +484,7 @@ def main() -> int:
         )
 
     nics = host_addrs()
+    host_preflight(nics)
 
     # --- Management address on this host ---
     mgmt_ip = None
@@ -323,6 +630,26 @@ def main() -> int:
         elif not d.startswith("/dev/disk/by-id/"):
             warnings.append(f"{d}: prefer /dev/disk/by-id paths, sdX names can change across reboots")
 
+    # --- Charm channels: the snap's shipped manifest for RELEASE is the base ---
+    base_path = None
+    if release and charm_channel != "default":
+        base, base_path = load_base(release)
+        if base is None:
+            (warnings if check_only else errors).append(
+                f"no shipped manifest for RELEASE {release!r} ({base_path}); install the snap first: "
+                f"sudo snap install openstack --channel {release}"
+            )
+            base = {}
+        else:
+            warnings.extend(check_overrides(base, charm_overrides))
+        base_merged = apply_charm_settings(base, release, charm_channel, charm_overrides)
+        if base:
+            w, e = charmhub_check(base_merged, host_base(), os.environ.get("CHARMHUB_BASE_CHECK", "warn").lower())
+            warnings.extend(w)
+            errors.extend(e)
+    else:
+        base_merged = apply_charm_settings({}, release or "", "", charm_overrides)
+
     for w in warnings:
         print(f"warning: {w}")
     if errors:
@@ -375,32 +702,14 @@ def main() -> int:
         }
     }
 
-    # Charm channels (see OPENSTACK_CORE_CHARMS). Feature charms go under
-    # features.<name>; listing a feature here doesn't enable it.
-    core_charms: dict = {}
-    features: dict = {}
-    if charm_channel and charm_channel != "default":
-        core_charms = {c: {"channel": charm_channel} for c in OPENSTACK_CORE_CHARMS}
-        for c in OPENSTACK_SNAP_CHARMS:
-            core_charms[c]["config"] = {"snap-channel": charm_channel}
-        features = {
-            f: {"software": {"charms": {c: {"channel": charm_channel} for c in charms}}}
-            for f, charms in OPENSTACK_FEATURE_CHARMS.items()
-        }
-    for name, chan in charm_overrides.items():
-        owner = next((f for f, cs in OPENSTACK_FEATURE_CHARMS.items() if name in cs), None)
-        if owner:
-            features.setdefault(owner, {"software": {"charms": {}}})["software"]["charms"][name] = {"channel": chan}
-        else:
-            core_charms.setdefault(name, {})["channel"] = chan
-    if core_charms:
-        manifest["core"]["software"] = {"charms": core_charms}
-    if features:
-        manifest["features"] = features
+    # The shipped manifest (with CHARM_CHANNEL / CHARM_CHANNELS applied) is the
+    # base; the site settings above are merged over it.
+    manifest = deep_merge(base_merged, manifest)
 
     header = (
         "# Generated by render_manifest.py from site.env. Edit site.env, not this file.\n"
-        f"# Node: {fqdn}\n\n"
+        f"# Node: {fqdn}\n"
+        f"# Base: {base_path or 'none (CHARM_CHANNEL=default)'}\n\n"
     )
     try:
         import yaml  # python3-yaml ships with Ubuntu (cloud-init needs it)

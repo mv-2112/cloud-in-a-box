@@ -31,11 +31,14 @@ if [[ ${1:-} == "--check" ]]; then
   exec python3 -I render_manifest.py --check-only
 fi
 
-# 1. Validate and render manifest.yaml + ../terraform/site.auto.tfvars.json
+# 1. The snap first: render_manifest.py starts from the manifest it ships for
+# $RELEASE (etc/manifests/<track>/<risk>.yml). Re-running is a no-op.
+sudo snap install openstack --channel "$RELEASE"
+
+# 2. Validate and render manifest.yaml + ../terraform/site.auto.tfvars.json
 python3 -I render_manifest.py
 
-# 2. Snap and node preparation
-sudo snap install openstack --channel "$RELEASE"
+# 3. Node preparation (LXD, Juju bootstrap, ...)
 sunbeam prepare-node-script --bootstrap | bash -x
 
 # prepare-node-script adds us to snap_daemon; this shell doesn't have the
@@ -43,7 +46,7 @@ sunbeam prepare-node-script --bootstrap | bash -x
 # script), so run sunbeam through `sg`.
 sb() { sg snap_daemon -c "$(printf '%q ' sunbeam "$@")"; }
 
-# 3. Bootstrap and configure from the manifest
+# 4. Bootstrap and configure from the manifest
 sb cluster bootstrap --role control,compute,storage,network \
   --manifest "$HERE/manifest.yaml" --accept-defaults
 sb configure --manifest "$HERE/manifest.yaml" --accept-defaults
@@ -51,10 +54,10 @@ sb configure --manifest "$HERE/manifest.yaml" --accept-defaults
 # Secrets this script writes (admin_openrc, vault_keys, certs/) are created
 # readable by this user only. umask is scoped to those commands: a global one
 # would leak into the sudo'd bootstrap steps. admin_openrc is written after
-# TLS is enabled (step 4): before that, its Keystone URL is plain http and it
+# TLS is enabled (step 5): before that, its Keystone URL is plain http and it
 # has no OS_CACERT.
 
-# 4. Vault and secrets
+# 5. Vault and secrets
 sb enable vault
 # vault_keys holds all 5 unseal keys AND the root token, on the same host as
 # the vault they protect; fixups/post_reboot.sh needs it to unseal after a
@@ -86,7 +89,7 @@ sb enable tls self-signed --endpoint public --endpoint internal --endpoint rgw
 # and OS_CACERT (Sunbeam's CA).
 (umask 077; sb openrc > admin_openrc)
 
-# 5. Load balancer (Octavia on OVN)
+# 6. Load balancer (Octavia on OVN)
 sb enable loadbalancer
 sudo snap set openstack feature.microovn-sdn=true
 sudo snap set openstack ovn.provider=microovn
@@ -160,7 +163,7 @@ sb loadbalancer provide_certificates
 
 cd "$HERE"
 
-# 6. Container infrastructure (Magnum)
+# 7. Container infrastructure (Magnum)
 sb enable caas
 
 cat <<EOF
