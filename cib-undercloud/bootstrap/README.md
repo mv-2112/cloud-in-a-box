@@ -21,6 +21,23 @@ before wiping (`--yes` skips that), and won't touch a disk holding a Ceph OSD
 without `--force-bluestore`. It replaces `fixups/nuke_disk.sh`, which zapped a
 fixed `sda`-`sdd` and could hit the system disk.
 
+## Checks and charm channels
+
+`./install.sh --check` (and the install itself, before it changes anything)
+checks the host as well as `site.env`: Docker, whose firewall rules silently
+cut off Juju's LXD containers so bootstrap fails at `apt-get update`, an
+active `ufw`, and an FQDN that doesn't resolve to the management address.
+
+The manifest starts from the one the snap ships for `RELEASE`
+(`/snap/openstack/current/etc/manifests/<track>/<risk>.yml`), with `site.env`
+merged over it, so the charm list and channels come from the snap. Each
+`CHARM_CHANNELS` override is compared with the shipped channel, and warned
+about if it is older, less stable, or redundant. Every charm's channel is
+also checked against Charmhub for this host's Ubuntu base (`warn` by default;
+`CHARMHUB_BASE_CHECK=error` blocks, `off` skips). The snap is installed before
+the render for this reason; `--check` on a fresh host skips the shipped-manifest
+checks with a warning.
+
 ## Starting again
 
 `./uninstall.sh` removes a Sunbeam install (finished or half-finished) so
